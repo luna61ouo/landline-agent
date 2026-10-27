@@ -3,8 +3,10 @@
 Behaviour carried over from the original system, each item learned on real calls:
   - The callee answers before we speak: on analog lines the hub's answer
     detection opens the gate; until then nothing goes to the model.
-  - Pre-greeting: the opening line is generated while it rings and played the
-    instant the callee picks up (saves about a second).
+  - The assistant listens first and answers what the callee actually said
+    (10-27: chosen over speed).  The old pre-greeting - generated
+    while ringing, played at pick-up - talked over menus and greetings it had
+    not heard; it is still available with pregreet=True but off by default.
   - Silence kick: nobody spoke for a while after pick-up -> the assistant opens.
   - Waiting for a human (transfer / hold music) mutes the assistant until the
     callee speaks for 0.3 s; prompts alone could not stop it talking to silence.
@@ -23,6 +25,7 @@ from google.genai import types
 
 from ..audio import audioop
 from .noise_gate import NoiseGate
+from .line_audio import RAW_VOICE_FLOOR, AutoGain, is_hold_phrase
 from ..domain.prompt import HANGUP_HINT  # noqa: F401  (re-exported for callers that build prompts)
 
 IN_GAIN = 4.0               # analog lines are quiet
@@ -44,6 +47,12 @@ RECALL_TEXT = ("（系統更正：剛才其實還在響鈴，對方沒有接起�
 REANSWER_TEXT = ("（對方現在真的接起來了。剛才的話對方沒聽到：如果對方先開口就回應他，"
                  "否則現在簡短打招呼、說明來意、問第一個問題。）")
 
+HUMAN_BACK_TEXT = ("（真人接起來了。你在等待時說的話對方都沒聽到。現在回應這個人："
+                   "如果他還不知道你是誰，簡短說明你代表誰、來意，再問問題。）")
+WAIT_TIMEOUT = 60.0         # waiting this long with no words from a person: ask the model to check the line
+WAIT_TIMEOUT_TEXT = ("（已經等了一分鐘還沒有真人說話。說一句「請問有人在嗎？」，然後停下來等對方回應，"
+                     "先不要掛斷。之後還是完全沒人回應，系統會再提醒你。）")
+
 # Don't talk over the callee's "hello" (on a real call the callee answered with the
 # business name and the pre-greeting started in the same instant, both talked at once).
 GREET_AFTER_QUIET = 0.6     # the callee's opening words are over after this much quiet
@@ -63,6 +72,22 @@ def greet_ready(now: float, t_ans: float, last_voiced: float, heard: bool, infer
 
 
 MIN_HEARD_CHARS = 2        # recognised characters before we believe the callee said something
+
+
+def wait_step(text: str, n_chars: int, *, waiting: bool, recall: bool, opened: bool, answered: bool) -> str | None:
+    """Pure decision on one piece of the callee's transcript (10-27 transfer call):
+    "hold" = still on hold, stay muted; "unmute" = a person spoke; "start" = a hold
+    or menu phrase arrived while talking -> mute and wait; None = nothing to do."""
+    hold = is_hold_phrase(text)
+    if waiting and not recall:
+        if hold:
+            return "hold"
+        if n_chars >= MIN_HEARD_CHARS and opened:
+            return "unmute"
+        return None
+    if not waiting and hold and opened and answered:
+        return "start"
+    return None
 
 
 def word_chars(text: str) -> int:
@@ -139,7 +164,7 @@ class GeminiLive:
     async def run(self, line, instructions: str, log, tools, max_sec: int = 300, nudge_after: float | None = None,
                   inject: asyncio.Queue | None = None, silence_kick: float = SILENCE_KICK,
                   quiet_after: float | None = None,
-                  pregreet: bool = True, tool_handlers: dict | None = None) -> tuple[str, str]:
+                  pregreet: bool = False, tool_handlers: dict | None = None) -> tuple[str, str]:
         """Run one connected call.  Returns (end reason, who ended it).
 
         inject / tool_handlers are only for operator-authorized plugins; the
@@ -147,11 +172,25 @@ class GeminiLive:
         log.prompt("assistant", instructions)
         st = {"rs_in": None, "rs_out": None, "voiced_ms": 0, "last_voiced": 0.0, "heard_at": 0.0, "heard_chars": 0, "nudge_chars": 0, "callee_turn": False, "waiting": False,
               "wait_voiced": 0, "ai_last": 0.0, "nudged_for": 0.0, "t0": 0.0, "held": [] if pregreet else None,
-              "opened": False, "quiet_at": 0.0}
-        gate = NoiseGate(min_rms=CALLEE_VOICE_RMS)
+              "opened": False, "quiet_at": 0.0, "wait_since": 0.0, "recall": False}
+        gate = NoiseGate(min_rms=CALLEE_VOICE_RMS)        # while the assistant talks: strict, its own echo is on the line
+        raw_gate = NoiseGate(min_rms=RAW_VOICE_FLOOR)     # otherwise: relative to the background, so quiet callees count
+        agc = AutoGain(base=IN_GAIN)
 
         def ai_head():
             return log.now() + line.queued_sec()
+
+        def start_waiting(why: str):
+            st["waiting"], st["wait_voiced"], st["wait_since"] = True, 0, log.now()
+            line.clear()
+            log.note("ai", f"waiting for a human (muted, {why})")
+            log.event("wait_start", why=why)
+
+        async def human_back(text: str):
+            st["waiting"] = False
+            log.event("wait_end", heard=text[:40])
+            log.note("ai", "a person spoke, unmuted")
+            await session.send_realtime_input(text=HUMAN_BACK_TEXT)
 
         async with genai.Client(api_key=self.api_key).aio.live.connect(
                 model=self.model, config=self._config(instructions, tools)) as session:
@@ -168,7 +207,9 @@ class GeminiLive:
                     await asyncio.sleep(0.2)
                     now = log.now()
                     spoke = st["voiced_ms"] >= 200 and now - st["last_voiced"] > 0.8
-                    if spoke or now - st["t0"] > silence_kick or not line.callee_talking:
+                    # never just because the callee is quiet at pick-up: give them silence_kick
+                    # seconds to say hello, and answer what they said (10-27)
+                    if spoke or (now - st["t0"] > silence_kick and now - st["last_voiced"] > 0.8):
                         log.event("kickoff", reason="callee_spoke" if spoke else f"silence_{silence_kick:g}s")
                         await session.send_realtime_input(text=KICK_TEXT)
                         return
@@ -204,6 +245,11 @@ class GeminiLive:
                     now = log.now()
                     if now > max_sec:
                         return "max_duration", "system"
+                    if st["waiting"] and not st["recall"] and st["wait_since"] and now - st["wait_since"] > WAIT_TIMEOUT:
+                        st["waiting"] = False
+                        log.event("wait_timeout")
+                        log.note("system", f"no person after {WAIT_TIMEOUT:g} s of waiting")
+                        await session.send_realtime_input(text=WAIT_TIMEOUT_TEXT)
                     if not line.answered.is_set() and now > RING_LIMIT:
                         log.note("system", f"no answer after {RING_LIMIT} s")
                         return "no_answer", "system"
@@ -241,12 +287,12 @@ class GeminiLive:
                     log.event("recalled", dropped_sec=round(line.queued_sec(), 2))
                     log.note("system", "still ringing - the pick-up was misjudged; assistant muted")
                     line.clear()
-                    st["waiting"], st["wait_voiced"] = True, -10**9   # only the real pick-up unmutes
+                    st["waiting"], st["wait_voiced"], st["recall"] = True, -10**9, True   # only the real pick-up unmutes
                     await session.send_realtime_input(text=RECALL_TEXT)
                     await line.answered.wait()
                     if line.ended.is_set():
                         return
-                    st["waiting"], st["heard_at"], st["ai_last"] = False, log.now(), log.now()
+                    st["waiting"], st["recall"], st["heard_at"], st["ai_last"] = False, False, log.now(), log.now()
                     log.event("reanswered", how=line.answer_how)
                     log.note("system", f"callee answered ({line.answer_how})")
                     await session.send_realtime_input(text=REANSWER_TEXT)
@@ -263,17 +309,24 @@ class GeminiLive:
                         raw = await asyncio.wait_for(line.audio_in.get(), timeout=0.5)
                     except asyncio.TimeoutError:
                         continue
-                    pcm8 = audioop.mul(raw, 2, IN_GAIN)
-                    passes = gate.feed(audioop.rms(pcm8, 2))
-                    if gate.loud:
-                        st["voiced_ms"] += len(pcm8) // 16
+                    raw_rms = audioop.rms(raw, 2)
+                    strict = gate.feed(raw_rms * IN_GAIN)
+                    relative = raw_gate.feed(raw_rms)
+                    ai_talking = log.now() < st["ai_last"] + 0.4
+                    if ai_talking:
+                        # our own voice echoes back on an analog line: old fixed gain and strict floor
+                        passes, loud, gain = strict, gate.loud, IN_GAIN
+                    else:
+                        if raw_gate.loud:
+                            agc.update(raw_rms)
+                        passes, loud, gain = relative, raw_gate.loud, agc.gain
+                    pcm8 = audioop.mul(raw, 2, gain)
+                    if loud:
+                        ms = len(pcm8) // 16
+                        st["voiced_ms"] += ms
                         st["last_voiced"] = log.now()
                         if st["waiting"]:
-                            st["wait_voiced"] += len(pcm8) // 16
-                            if st["wait_voiced"] >= 300:
-                                st["waiting"] = False
-                                log.event("wait_end")
-                                log.note("ai", "callee spoke, unmuted")
+                            st["wait_voiced"] += ms
                     pcm16, st["rs_in"] = audioop.ratecv(pcm8, 2, 1, 8000, 16000, st["rs_in"])
                     log.audio("them", pcm16)          # the black box keeps what was really on the line
                     if not st["opened"] and pregreet:
@@ -305,10 +358,7 @@ class GeminiLive:
                                 await session.send_tool_response(function_responses=[
                                     types.FunctionResponse(id=fc.id, name=fc.name, response=result)])
                                 if fc.name == "wait_for_human":
-                                    st["waiting"], st["wait_voiced"] = True, 0
-                                    line.clear()
-                                    log.note("ai", "waiting for a human (muted)")
-                                    log.event("wait_start")
+                                    start_waiting("tool")
                                 elif fc.name == "press_keys":
                                     digits = "".join(c for c in str((fc.args or {}).get("digits", "")) if c in "0123456789*#wW")
                                     line.press(digits)
@@ -336,9 +386,20 @@ class GeminiLive:
                                     line.play(pcm8)
                                     st["ai_last"] = ai_head()
                         if sc.input_transcription and sc.input_transcription.text:
-                            log.transcript("them", sc.input_transcription.text)
-                            n = word_chars(sc.input_transcription.text)
+                            text = sc.input_transcription.text
+                            log.transcript("them", text)
+                            n = word_chars(text)
                             st["heard_chars"] += n
+                            # waiting ends on a person's words, not on any sound: hold prompts,
+                            # menus and transfer ringback used to unmute the assistant (10-27)
+                            step = wait_step(text, n, waiting=st["waiting"], recall=st["recall"],
+                                             opened=st["opened"], answered=line.answered.is_set())
+                            if step == "hold":
+                                log.event("hold_phrase", text=text[:40])
+                            elif step == "unmute":
+                                await human_back(text)
+                            elif step == "start":
+                                start_waiting("hold_phrase")
                         if sc.output_transcription and sc.output_transcription.text:
                             log.transcript("ai", sc.output_transcription.text)
                         if sc.turn_complete:

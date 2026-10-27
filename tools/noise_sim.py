@@ -43,7 +43,7 @@ def load_pcm8(path: Path) -> bytes:
 class SimLine:
     """Same surface as HubLine, wired to a simulated callee."""
 
-    def __init__(self, noise: bytes, gain: float, ring_sec: float):
+    def __init__(self, noise: bytes, gain: float, ring_sec: float, voice_gain: float = 1.0):
         self.ended = asyncio.Event()
         self.answered = asyncio.Event()
         self.answer_how = "sim"
@@ -54,6 +54,7 @@ class SimLine:
         self.to_callee: asyncio.Queue = asyncio.Queue()   # what the assistant says, paced by the line
         self.callee_out = bytearray()                     # what the simulated person says (8 kHz)
         self.noise, self.gain, self.ring_sec = noise, gain, ring_sec
+        self.voice_gain = voice_gain     # < 1 = a quiet callee (10-27: a transferred call came in ~20 dB down)
         self._play_end = 0.0
         self._out = bytearray()
         self._tasks = []
@@ -80,7 +81,7 @@ class SimLine:
             if self.callee_out:
                 voice = bytes(self.callee_out[:FRAME * 2]).ljust(FRAME * 2, b"\0")
                 del self.callee_out[:FRAME * 2]
-                frame = audioop.add(frame, voice, 2)
+                frame = audioop.add(frame, audioop.mul(voice, 2, self.voice_gain), 2)
             self.audio_in.put_nowait(frame)
             # assistant audio reaches the callee in real time; silence in between keeps the
             # stream going, otherwise the callee's model never hears the turn end
@@ -176,6 +177,7 @@ async def main():
     ap.add_argument("--callee", help="brief for a simulated person; omit for a callee who never speaks")
     ap.add_argument("--max-sec", type=int, default=90)
     ap.add_argument("--ring", type=float, default=3.0)
+    ap.add_argument("--voice-gain", type=float, default=1.0, help="callee loudness; 0.03 = a very quiet line")
     a = ap.parse_args()
     cfg = config_mod.load(a.config)
     req = validate({"number": "0212345678", "brief": Path(a.brief).read_text(encoding="utf-8"),
@@ -183,7 +185,7 @@ async def main():
     if not isinstance(req, ValidatedCallRequest):
         sys.exit(f"invalid: {req.errors}")
     permit = az.for_request(az.Settings(allowlist=frozenset({req.number})), req.number)
-    line = SimLine(load_pcm8(Path(a.noise)), a.gain, a.ring)
+    line = SimLine(load_pcm8(Path(a.noise)), a.gain, a.ring, a.voice_gain)
     jobs = []
     if a.callee:
         jobs.append(asyncio.create_task(callee(line, cfg.secret(cfg.voice_key_file), cfg.voice_model,
