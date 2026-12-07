@@ -1,7 +1,12 @@
 """Where the right to dial comes from.
 
-A `DialPermit` is the only thing the call runner accepts.  There are exactly
-four sources:
+A `DialPermit` is the only thing the call runner accepts.  The private
+constructor key is a guard against mistakes inside this codebase, not a
+security boundary: any code running in the daemon's process (a plugin
+included) can do anything the daemon can.  The boundary is the process and
+its files: the requester API, the approver socket and the token files.
+
+Sources (plus "dev", used only by tools/dev_call.py):
 
   allowlist     allowlist on, number on it (a standing, pre-approved yes)
   ticket        allowlist on, number not on it, a human approved a ticket
@@ -64,6 +69,12 @@ def for_plugin(s: Settings, plugin: str, number: str) -> Union[DialPermit, NotAu
     if plugin not in s.authorized_plugins:
         return NotAuthorized(f"plugin {plugin!r} is not listed under [plugins].dial_authority")
     return DialPermit(number, f"plugin:{plugin}", _key=_MINT)
+
+
+def for_developer(number: str) -> DialPermit:
+    """tools/dev_call.py only: recorded as "dev" so it is never mistaken for an
+    allowlisted call."""
+    return DialPermit(number, "dev", _key=_MINT)
 
 
 def approval_enabled(s: Settings) -> bool:

@@ -17,6 +17,7 @@ config.toml:
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import logging
 import sys
@@ -29,6 +30,7 @@ import discord
 
 log = logging.getLogger("approver-discord")
 PREFIX = "lla"
+SHOWN = 900          # brief characters shown in the card; longer briefs come as a file too
 
 TEXT = {
     "zh-TW": {"title": "📞 想打電話給「{label}」", "number": "號碼", "purpose": "用途",
@@ -36,14 +38,24 @@ TEXT = {
               "yes": "✅ 同意撥打", "no": "❌ 不要", "only": "只有核准人可以按。",
               "approved": "✅ 同意了，現在撥。", "denied": "❌ 好，不打。", "expired_msg": "（已失效，沒有撥）",
               "already": "這張已經是「{state}」了。", "failed": "⚠️ 沒送成功（{err}），這通不會撥。",
-              "revised": "（簡報改過，請看新的這張）"},
+              "revised": "（簡報改過，請看新的這張）",
+              "long": "⚠️ 簡報共 {n} 字，這裡只顯示前 {shown} 字。全文在附件 brief.txt，看完再按。",
+              "mismatch": "⚠️ 這張的內容已經改過，請看最新那張。"},
     "en": {"title": "📞 Call “{label}”?", "number": "Number", "purpose": "Purpose",
            "note": "Nothing is dialled unless you approve. One call only. Expires {when}.", "brief": "Brief",
            "yes": "✅ Approve", "no": "❌ Deny", "only": "Only the approver can do this.",
            "approved": "✅ Approved, dialling now.", "denied": "❌ Denied.", "expired_msg": "(expired, not dialled)",
            "already": "Already {state}.", "failed": "⚠️ Could not send ({err}); nothing will be dialled.",
-           "revised": "(brief revised, see the new request)"},
+           "revised": "(brief revised, see the new request)",
+           "long": "⚠️ The brief has {n} characters; only the first {shown} are shown. Read brief.txt before deciding.",
+           "mismatch": "⚠️ This request changed; look at the latest one."},
 }
+
+
+def _safe(text: str) -> str:
+    """Text from the requester must not be able to close our code block or
+    restyle the card."""
+    return (text or "").replace("```", "`\u200b``")
 
 
 class Approver(discord.Client):
@@ -80,26 +92,33 @@ class Approver(discord.Client):
         if t.get("type") != "approval" or t.get("state") != "pending" or time.time() > t["expires"]:
             return
         tid = t["ticket_id"]
-        old = self.sent.pop(tid, None)
-        if old:
-            try:
-                await old.edit(content=self.t["revised"], view=None, embed=None)
-            except discord.HTTPException:
-                pass
+        for stale in {tid, t.get("replaces")} - {None}:
+            old = self.sent.pop(stale, None)
+            if old:
+                try:
+                    await old.edit(content=self.t["revised"], view=None, embed=None)
+                except discord.HTTPException:
+                    pass
         user = await self.fetch_user(self.user_id)
         dm = user.dm_channel or await user.create_dm()
         exp = int(t["expires"])
-        embed = discord.Embed(title=self.t["title"].format(label=t.get("label") or "?"), colour=0x2E86C1,
+        esc = discord.utils.escape_markdown
+        embed = discord.Embed(title=self.t["title"].format(label=esc(t.get("label") or "?")), colour=0x2E86C1,
                               description=f"**{self.t['number']}**: {t['number']}\n**{self.t['purpose']}**: "
-                                          f"{t.get('purpose') or '-'}\n\n" + self.t["note"].format(when=f"<t:{exp}:R>"))
+                                          f"{esc(t.get('purpose') or '-')}\n\n" + self.t["note"].format(when=f"<t:{exp}:R>"))
         brief = (t.get("brief") or "").strip()
+        files = []
         if brief:
-            embed.add_field(name=self.t["brief"], value="```\n" + brief[:950] + "\n```", inline=False)
-        embed.set_footer(text=tid)
+            embed.add_field(name=self.t["brief"], value="```\n" + _safe(brief[:SHOWN]) + "\n```", inline=False)
+            if len(brief) > SHOWN:
+                embed.add_field(name="\u200b", value=self.t["long"].format(n=len(brief), shown=SHOWN), inline=False)
+                files.append(discord.File(io.BytesIO(brief.encode("utf-8")), filename="brief.txt"))
+        sha = (t.get("brief_sha256") or "")[:16]
+        embed.set_footer(text=f"{tid} · {sha}")
         view = discord.ui.View(timeout=None)
-        view.add_item(discord.ui.Button(style=discord.ButtonStyle.success, label=self.t["yes"], custom_id=f"{PREFIX}|yes|{tid}"))
-        view.add_item(discord.ui.Button(style=discord.ButtonStyle.secondary, label=self.t["no"], custom_id=f"{PREFIX}|no|{tid}"))
-        self.sent[tid] = await dm.send(embed=embed, view=view)
+        view.add_item(discord.ui.Button(style=discord.ButtonStyle.success, label=self.t["yes"], custom_id=f"{PREFIX}|yes|{tid}|{sha}"))
+        view.add_item(discord.ui.Button(style=discord.ButtonStyle.secondary, label=self.t["no"], custom_id=f"{PREFIX}|no|{tid}|{sha}"))
+        self.sent[tid] = await dm.send(embed=embed, view=view, files=files)
         self.loop.create_task(self._expire(tid, exp))
 
     async def _expire(self, tid: str, exp: int):
@@ -118,14 +137,18 @@ class Approver(discord.Client):
         if it.user.id != self.user_id:
             await it.response.send_message(self.t["only"], ephemeral=True)
             return
-        _, verb, tid = (cid.split("|") + ["", ""])[:3]
+        _, verb, tid, sha = (cid.split("|") + ["", "", ""])[:4]
+        body = {"approve": verb == "yes", "decided_by": f"discord:{it.user.id}"}
+        if sha:
+            body["brief_sha256"] = sha          # the brief this card showed
         try:
-            async with self._api() as s, s.post(f"http://agent/v1/approvals/{tid}/decision",
-                                                json={"approve": verb == "yes", "decided_by": f"discord:{it.user.id}"}) as r:
+            async with self._api() as s, s.post(f"http://agent/v1/approvals/{tid}/decision", json=body) as r:
                 res = await r.json(content_type=None)
         except Exception as e:
-            res = {"ok": False, "error": repr(e)}
-        if not res.get("ok"):
+            res = {"ok": False, "error": type(e).__name__}
+        if not res.get("ok") and str(res.get("error", "")).startswith("brief_mismatch"):
+            note = self.t["mismatch"]
+        elif not res.get("ok"):
             note = self.t["failed"].format(err=res.get("error"))
         elif not res.get("changed"):
             note = self.t["already"].format(state=res.get("state"))

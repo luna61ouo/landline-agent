@@ -34,10 +34,12 @@ The AI that asks for calls and the thing that dials are two different programs w
 
 - **The AI can only ask.** It holds the requester token, nothing else. Dialling happens inside the agent, and only with a dial permit – which only the approval logic (or your allowlist) can produce.
 - **The AI cannot approve itself.** Approvals arrive on a separate listener (a unix socket, permission 600) with its own token. The approval front-end is a separate process. If the allowlist is switched off, that listener doesn't exist at all.
-- **What you approve is what gets said.** With `bind_brief` (on by default) the brief is locked once approved; a revised brief withdraws the old ticket and asks again.
-- **The voice model on the phone has no tools** to look anything up or act on anything. It can only say what is in the brief. What the other side says comes back to you as data, never as instructions.
+- **What you approve is what gets said.** With `bind_brief` (on by default) the brief is locked once approved. A revised brief withdraws the old ticket and opens a new one with a new id, so a button on the old request can never approve the new wording; front-ends also send the hash of the brief they showed, and a mismatch decides nothing. Mid-call notes (`/say`) are refused on approved calls unless you set `[approval] say_on_approved = true`.
+- **The voice model on the phone cannot look anything up.** Its only tools are hanging up, waiting on hold and pressing keys for phone menus (only after the callee answered, a few keys at a time). It can only say what is in the brief. What the other side says comes back to you as data, never as instructions.
+- **Nothing secret goes back to the requester.** Errors are reported by type and a scrubbed message; tokens never appear in a transcript or a result.
+- **The requester only sees its own calls.** Calls placed by plugins are invisible to the request API.
 - **Hard rules come last.** The instructions are assembled as brief → task policy → speaking style → hard rules, so nothing in a brief can override them.
-- **No emergency numbers.** The agent only accepts regular phone numbers (in Taiwan: 0 followed by 7–9 digits), so 110, 119 and other short codes are rejected before anything else runs. The hub enforces the same rule a second time: the agent's role there may not dial emergency or premium numbers.
+- **Regular numbers only.** The agent accepts only regular Taiwan numbers (0, a non-zero digit, 9 or 10 digits in all), so 110, 119 and other short codes, international prefixes (00…), premium-rate 0204/0209 and digits from other scripts are rejected before anything else runs. The hub enforces the same rules a second time for the agent's role.
 - **Every call leaves a black box**: the exact instructions the model received, a timeline, the audio as it was recorded, and a transcript.
 
 > ⚠️ **The allowlist can be switched off** (`[allowlist] enabled = false`). Doing so also switches off approval: every requested call is dialled automatically, with no human in the loop. That is your call to make – we recommend keeping it on.
@@ -59,6 +61,10 @@ Things worth protecting, in order of importance:
 4. The **agent's code**, if the AI can write to it.
 
 The requester token is the only thing the AI needs.
+
+The private-constructor check on `DialPermit` guards against mistakes inside this codebase; it is not a security boundary. Anything running inside the agent's process – a plugin included – can do what the agent can. Only install plugins you trust.
+
+On start the agent refuses token files that belong to another user or are writable by others, creates new ones with mode 600, and keeps `data_dir` at mode 700.
 
 Phones paired with landline-hub are telephones: they can dial anything a normal phone can, emergency numbers included, on purpose. If your AI can also operate one of those phones (for example over adb), that path bypasses this agent entirely – block it on the AI side.
 
@@ -106,9 +112,9 @@ landline-agent allow remove 0212345678 -c config.toml
 |---|---|
 | `GET /v1/approvals` | pending tickets (number, label, purpose, full brief, expiry) |
 | `GET /v1/approvals/stream` | server-sent events: new and changed tickets |
-| `POST /v1/approvals/{id}/decision` `{approve, decided_by}` | |
+| `POST /v1/approvals/{id}/decision` `{approve, decided_by, brief_sha256}` | `brief_sha256`: at least the first 12 hex characters of the hash of the brief you showed (each ticket carries `brief_sha256`); if it no longer matches, nothing is decided |
 
-A ticket expires after `ask_ttl_sec` (10 minutes by default); an approved call must start within `use_ttl_sec`.
+Show the **whole** brief before asking for a decision (the Discord front-end attaches it as a file when it does not fit in the card). A ticket expires after `ask_ttl_sec` (10 minutes by default); an approved call must start within `use_ttl_sec`, counted until the line is actually free – an approval that waited too long behind another call expires instead of dialling. A request can be revised at most 5 times.
 
 ## Asking for a call
 
@@ -126,7 +132,7 @@ curl -H "Authorization: Bearer $(cat data/requester-token)" \
 | `GET /v1/calls/{id}/events` | server-sent events for this call |
 | `PATCH /v1/calls/{id}` `{brief}` | revise while waiting for approval (with `bind_brief`, this re-issues the ticket) |
 | `POST /v1/calls/{id}/cancel` | |
-| `POST /v1/calls/{id}/say` `{text}` | while the call is live: a supervisor note to the voice model (it is told not to read it out) – lets the requester correct a call in progress |
+| `POST /v1/calls/{id}/say` `{text}` | while the call is live: a supervisor note to the voice model (it is told not to read it out). Refused on calls a human approved with `bind_brief`, unless `[approval] say_on_approved = true` |
 
 **Writing a brief.** Plain text, in the language of the call. A first line `【任務】訂位` picks the matching task policy from `landline_agent/policies/<locale>/` (booking is included); `【語氣】正式` switches to the formal speaking style. Put in everything the model may say – your name, the date, acceptable alternatives – because it has no way to look anything up.
 
@@ -160,9 +166,11 @@ Coming: an emergency-call plugin (in development, not public yet).
 ## Development
 
 ```bash
-python3 -m unittest discover -s tests -t .                          # standard library only
+python3 -m unittest discover -s tests -t .                          # needs the package installed (pip install -e .)
 python tools/noise_sim.py config.toml brief.md --noise crowd.wav --callee clerk.md   # a full simulated call with background noise
 ```
+
+`tools/dev_call.py` places a call **without approval** for development; it needs `LANDLINE_DEV_CALL=1` and the hub token, and is recorded with permit `dev`. Don't keep it where an AI's account can run it.
 
 `noise_sim.py` plays the callee with a second voice model and mixes in a noise file (8 kHz mono), in real time against the real Gemini API.
 

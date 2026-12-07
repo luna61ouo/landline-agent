@@ -22,6 +22,8 @@ from pathlib import Path
 
 from ..audio import audioop
 
+from ..redact import describe, scrub
+
 RATE = 16000
 VOICE_RMS = 400
 # Rough price, USD per million tokens (third-party summary, not checked against a bill).
@@ -94,8 +96,11 @@ class CallLog:
             self._lines.append([self.now(), label, text])
 
     def error(self, where: str, exc: BaseException) -> None:
-        self.event("error", where=where, error=repr(exc), traceback="".join(traceback.format_exception(exc)))
-        self.note("system", f"error @{where}: {exc!r}")
+        # Never repr(): an aiohttp error's repr carries the request headers, hub token included,
+        # and the transcript goes back to the requester (2026-12-07 audit).
+        what = describe(exc)
+        self.event("error", where=where, error=what, traceback=scrub("".join(traceback.format_exception(exc))))
+        self.note("system", f"error @{where}: {what}")
 
     def audio(self, track: str, pcm16: bytes, at: float | None = None) -> None:
         """Write 16 kHz PCM16 into `track` at time `at` (default: now minus its length)."""

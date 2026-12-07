@@ -100,8 +100,13 @@ class ServiceTest(unittest.IsolatedAsyncioTestCase):
         s = self.svc(bind_brief=True)
         cid = s.request(GOOD)["call_id"]
         s.update_brief(cid, "改問明天")
-        self.assertEqual(s.pending()[0]["brief"], "改問明天")
-        s.decide(cid, True, "human")
+        p = s.pending()
+        self.assertEqual([t["brief"] for t in p], ["改問明天"])
+        self.assertNotEqual(p[0]["ticket_id"], cid)                  # a new ticket, a new id
+        s.decide(cid, True, "human")                                 # the old button does nothing
+        await self.settle()
+        self.assertEqual(self.dialled, [])
+        s.decide(p[0]["ticket_id"], True, "human")
         await self.settle()
         self.assertEqual(self.dialled[0][2], "改問明天")
 

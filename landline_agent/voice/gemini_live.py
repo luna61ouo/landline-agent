@@ -117,6 +117,29 @@ def wait_step(text: str, n_chars: int, *, waiting: bool, recall: bool, opened: b
     return None
 
 
+KEYS_PER_PRESS = 16         # one menu choice or one extension number, not a phone number
+KEYS_PER_CALL = 48
+
+
+def press_check(raw: str, answered: bool, pressed: int) -> tuple[str, str | None]:
+    """Which keys the model may press now.  Returns (digits, error).
+
+    Keys only go out after the callee answered: while the call is still being
+    connected, extra digits could be taken by the exchange as more of the number
+    being dialled (2026-12-07 audit)."""
+    digits = "".join(c for c in str(raw) if c in "0123456789*#wW")
+    n = sum(c not in "wW" for c in digits)
+    if not answered:
+        return "", "the call is not answered yet; keys can only be pressed after it is"
+    if n == 0:
+        return "", "no keys given"
+    if n > KEYS_PER_PRESS:
+        return "", f"at most {KEYS_PER_PRESS} keys at a time"
+    if pressed + n > KEYS_PER_CALL:
+        return "", f"at most {KEYS_PER_CALL} keys per call"
+    return digits, None
+
+
 def word_chars(text: str) -> int:
     """Characters that look like words (CJK or letters); tags like <noise> do not count."""
     import re
@@ -484,16 +507,23 @@ class GeminiLive:
                             for fc in m.tool_call.function_calls:
                                 log.event("tool_call", name=fc.name, args=fc.args)
                                 result = {"ok": True}
+                                keys = ""
                                 if tool_handlers and fc.name in tool_handlers:
                                     result = await tool_handlers[fc.name](fc.args or {}) or result
+                                elif fc.name == "press_keys":
+                                    keys, why = press_check((fc.args or {}).get("digits", ""),
+                                                            line.answered.is_set(), st.get("keys", 0))
+                                    if why:
+                                        result = {"ok": False, "error": why}
+                                        log.event("press_refused", reason=why)
                                 await session.send_tool_response(function_responses=[
                                     types.FunctionResponse(id=fc.id, name=fc.name, response=result)])
                                 if fc.name == "wait_for_human":
                                     start_waiting("tool")
-                                elif fc.name == "press_keys":
-                                    digits = "".join(c for c in str((fc.args or {}).get("digits", "")) if c in "0123456789*#wW")
-                                    line.press(digits)
-                                    log.note("ai", f"pressed {digits}")
+                                elif fc.name == "press_keys" and keys:
+                                    st["keys"] = st.get("keys", 0) + sum(c not in "wW" for c in keys)
+                                    line.press(keys)
+                                    log.note("ai", f"pressed {keys}")
                                 elif fc.name == "end_call":
                                     log.note("ai", "hung up")
                                     await asyncio.sleep(line.queued_sec() + 0.8)

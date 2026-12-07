@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from .number import REGULAR_TW, normalize
+from .number import is_regular, normalize
 
 MAX_BRIEF = 8000
 MAX_LABEL = 60
@@ -31,8 +31,9 @@ def validate(raw: dict) -> ValidatedCallRequest | Invalid:
     if not isinstance(raw, dict):
         return Invalid(("request must be an object",))
     number = normalize(str(raw.get("number", "")))
-    if not REGULAR_TW.fullmatch(number):
-        errors.append("number: must be a regular phone number with area code")
+    if not is_regular(number):
+        errors.append("number: must be a regular Taiwan phone number with area code "
+                      "(no international, premium-rate or short codes)")
     brief = str(raw.get("brief", "")).strip()
     if not brief:
         errors.append("brief: required")

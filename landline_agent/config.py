@@ -6,6 +6,7 @@ import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import redact
 from .domain.prompt import PromptKit
 
 PKG = Path(__file__).resolve().parent
@@ -36,13 +37,14 @@ class Config:
     raw: dict
     nudge_after: float | None = 5.0      # callee finished, assistant still silent this long -> nudge
     quiet_after: float | None = 8.0      # line silent this long after the assistant spoke -> goodbye
+    say_on_approved: bool = False        # allow /say notes on calls a human approved for a fixed brief
 
     @property
     def calls_dir(self) -> Path:
         return self.data_dir / "calls"
 
     def secret(self, path: Path) -> str:
-        return path.read_text().strip()
+        return redact.remember(path.read_text().strip())
 
     def prompt_kit(self) -> PromptKit:
         p = PKG / "prompts" / self.locale
@@ -108,4 +110,5 @@ def load(path: str | Path) -> Config:
         raw=raw,
         nudge_after=_opt_float(raw.get("call", {}), "nudge_after_sec", 5.0),
         quiet_after=_opt_float(raw.get("call", {}), "quiet_hangup_sec", 8.0),
+        say_on_approved=raw.get("approval", {}).get("say_on_approved", False) is True,
     )

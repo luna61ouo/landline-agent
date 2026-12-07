@@ -17,10 +17,21 @@ from . import config as config_mod
 
 
 def _token(path: Path) -> str:
+    """Create the token 0600 from the first byte (O_EXCL), and refuse a token file
+    someone else could have written: whoever can plant the approver token can
+    approve their own calls."""
     if not path.exists():
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(secrets.token_urlsafe(32))
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(secrets.token_urlsafe(32))
+    st = path.stat()
+    if st.st_uid != os.getuid() or st.st_mode & 0o022:
+        raise SystemExit(f"refusing {path}: it must belong to this user and not be writable by others "
+                         f"(owner uid {st.st_uid}, mode {oct(st.st_mode & 0o777)})")
+    if st.st_mode & 0o044:
         os.chmod(path, 0o600)
+        print(f"WARNING: {path} was readable by others; set to 0600", flush=True)
     return path.read_text().strip()
 
 
