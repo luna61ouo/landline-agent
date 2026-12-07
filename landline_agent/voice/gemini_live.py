@@ -19,6 +19,7 @@ Behaviour carried over from the original system, each item learned on real calls
 from __future__ import annotations
 
 import asyncio
+import os
 
 from google import genai
 from google.genai import types
@@ -31,11 +32,37 @@ from ..domain.prompt import HANGUP_HINT  # noqa: F401  (re-exported for callers 
 IN_GAIN = 4.0               # analog lines are quiet
 CALLEE_VOICE_RMS = 700
 SILENCE_KICK = 2.0
+END_SILENCE_MS = 800
+START_SENS = types.StartSensitivity.START_SENSITIVITY_LOW   # 11-13 replay: HIGH did not stop the talk-over either
+BARGE_RAW_RMS = 400         # callee this loud (raw line level) while we talk = they are talking over us;
+                            # our own echo on the analog line stays far below (11-13 call: < 50)
+BARGE_MS = 300              # ...for this long -> stop our audio and drop the rest of that answer
+HANGUP_GRACE = 1.2          # after our goodbye, keep the line open this long for theirs
+HANGUP_GRACE_MAX = 4.0      # ...and at most this long while they are still talking        # the callee's turn is over only after this much quiet
+VOICE_NUDGE_AFTER = 2.5     # callee made a sound, no words came through, line quiet this long -> nudge
+VOICE_NUDGE_MIN_MS = 250    # ...and the sound lasted at least this long (not a click)
 RING_LIMIT = 50             # still ringing after this long = nobody answers
 CWC_TRIGGER, CWC_TARGET = 10000, 6000   # sliding context window: long calls stay affordable
 
+# After an interruption, tell the model how far the callee actually heard (11-30, idea from
+# ADK's cascade mode).  The model generates faster than the line plays, so when the callee
+# cuts in it believes it said seconds more than they heard, and then carries on with its
+# own list or assumes things were already said.
+#   "client"   = send_client_content(turn_complete=False): context only, no reply triggered
+#   "realtime" = send_realtime_input(text=...)
+#   ""         = off
+HEARD_HINT_MODE = os.environ.get("LANDLINE_HEARD_HINT", "client")
+HEARD_HINT_MIN_CHARS = 3    # less unheard than this is not worth a note ("子，六位" = 3 must count)
+HEARD_TAIL_CHARS = 24       # how much of the heard part to quote
+HEARD_UNHEARD_MAX = 80      # quote at most this much of the unheard part
+
 # Texts sent to the model (Taiwanese Mandarin, like the hard rules).
 NUDGE_TEXT = "（對方剛剛問了你問題、正在等你回答。現在就回答；資料裡沒有的就說不知道。）"
+# 11-13: the clerk's short "對對，沒錯" after the final recap never came through as words,
+# the assistant stayed silent ten seconds and the clerk hung up without a thank-you.
+VOICE_NUDGE_TEXT = ("（對方剛剛有出聲回應，但太短你可能沒聽清楚。如果你剛剛是在做最後的複述確認，"
+                    "就當作他說對了：現在說「好，謝謝您，麻煩了，掰掰」，然後呼叫 end_call。"
+                    "如果不是最後確認，就簡短請他再說一次。）")
 PREGREET_TAIL = "（這段開場白會在對方接起來的瞬間播放，所以要一口氣講完：打招呼、說明來意、接著問第一個問題，中間不要停下來等對方。）"
 QUIET_TEXT = "（對方已經好一陣子沒有出聲。請用一句話禮貌道別，然後呼叫 end_call 掛斷。）"
 QUIET_GRACE = 10.0          # after the goodbye prompt, the system hangs up if the call is still open
@@ -95,6 +122,30 @@ def word_chars(text: str) -> int:
     import re
     text = re.sub(r"<[^>]*>|\{[^}]*\}|\[[^\]]*\]", "", text)
     return sum(1 for c in text if c.isalpha())
+
+
+def split_heard(text: str, heard_sec: float, total_sec: float) -> tuple[str, str]:
+    """Pure: split one answer's transcript at the share of its audio that was played.
+
+    The transcript comes as whole sentences ahead of the audio (11-30 replay: the full
+    "不好意思，您是說兩點半嗎？" arrived with the first audio chunk), so when a piece
+    arrived says nothing about when it was heard; the share of the audio does."""
+    if total_sec <= 0:
+        return "", text
+    k = int(len(text) * min(1.0, max(0.0, heard_sec / total_sec)))   # a half-played character was not heard
+    return text[:k], text[k:]
+
+
+def heard_hint(heard: str, unheard: str) -> str | None:
+    """The note for the model, or None when too little went unheard to matter."""
+    if word_chars(unheard) < HEARD_HINT_MIN_CHARS:
+        return None
+    tail, miss = heard.strip()[-HEARD_TAIL_CHARS:], unheard.strip()
+    if len(miss) > HEARD_UNHEARD_MAX:
+        miss = miss[:HEARD_UNHEARD_MAX] + "……"
+    said = f"你剛剛講到「{tail}」就被對方打斷" if word_chars(tail) else "你剛開口就被對方打斷"
+    return (f"（系統提示：{said}，後面這段對方沒有聽到：「{miss}」。現在先聽完、回應對方說的話；"
+            "沒聽到的內容如果還需要，之後找空檔用一句話簡短補上，不要整段重講。）")
 
 
 def quiet_step(now: float, ai_last: float, last_voiced: float, prompted_at: float,
@@ -158,7 +209,11 @@ class GeminiLive:
             # background noise must not count as the callee starting to talk
             realtime_input_config=types.RealtimeInputConfig(
                 automatic_activity_detection=types.AutomaticActivityDetection(
-                    start_of_speech_sensitivity=types.StartSensitivity.START_SENSITIVITY_LOW)),
+                    start_of_speech_sensitivity=START_SENS,
+                    # 11-13: shop staff pause mid-sentence ("一點是嗎？……我們兩點半休息"); the default
+                    # end-of-turn cut in at the breath and the assistant talked over them
+                    end_of_speech_sensitivity=types.EndSensitivity.END_SENSITIVITY_LOW,
+                    silence_duration_ms=END_SILENCE_MS)),
         )
 
     async def run(self, line, instructions: str, log, tools, max_sec: int = 300, nudge_after: float | None = None,
@@ -172,7 +227,9 @@ class GeminiLive:
         log.prompt("assistant", instructions)
         st = {"rs_in": None, "rs_out": None, "voiced_ms": 0, "last_voiced": 0.0, "heard_at": 0.0, "heard_chars": 0, "nudge_chars": 0, "callee_turn": False, "waiting": False,
               "wait_voiced": 0, "ai_last": 0.0, "nudged_for": 0.0, "t0": 0.0, "held": [] if pregreet else None,
-              "opened": False, "quiet_at": 0.0, "wait_since": 0.0, "recall": False}
+              "opened": False, "quiet_at": 0.0, "wait_since": 0.0, "recall": False,
+              "post_ai_ms": 0, "vnudged_for": -1.0, "barge_ms": 0, "drop_turn": False, "post_ai_first": 0.0,
+              "turns": {}, "turn_no": 0, "gen": False, "cut": None}
         gate = NoiseGate(min_rms=CALLEE_VOICE_RMS)        # while the assistant talks: strict, its own echo is on the line
         raw_gate = NoiseGate(min_rms=RAW_VOICE_FLOOR)     # otherwise: relative to the background, so quiet callees count
         agc = AutoGain(base=IN_GAIN)
@@ -183,6 +240,7 @@ class GeminiLive:
         def start_waiting(why: str):
             st["waiting"], st["wait_voiced"], st["wait_since"] = True, 0, log.now()
             line.clear()
+            st["turns"], st["cut"] = {}, None      # waiting has its own note for the model
             log.note("ai", f"waiting for a human (muted, {why})")
             log.event("wait_start", why=why)
 
@@ -191,6 +249,47 @@ class GeminiLive:
             log.event("wait_end", heard=text[:40])
             log.note("ai", "a person spoke, unmuted")
             await session.send_realtime_input(text=HUMAN_BACK_TEXT)
+
+        def turn_rec(n: int) -> dict:
+            # one answer: its transcript, seconds of audio generated (dropped ones too),
+            # when its playback started and ended, seconds that went onto the line
+            return st["turns"].setdefault(n, {"text": "", "audio": 0.0, "start": 0.0, "end": 0.0, "queued": 0.0})
+
+        def mark_cut():
+            """The callee cut in now: remember which answer was playing and how much of it went out."""
+            if st["cut"]:
+                return
+            now = log.now()
+            for n in sorted(st["turns"]):
+                r = st["turns"][n]
+                if r["start"] and r["end"] > now:
+                    st["cut"] = (n, min(now - r["start"], r["queued"]))
+                    return
+
+        async def resolve_cut():
+            """The assistant was cut off: tell the model what the callee did not hear.
+            Runs once the cut turn has finished generating, so the unheard rest is known."""
+            cut, st["cut"] = st["cut"], None
+            if not cut or st["waiting"] or st["recall"]:
+                return
+            n, heard_sec = cut
+            r = turn_rec(n)
+            heard, unheard = split_heard(r["text"], heard_sec, r["audio"])
+            unheard += "".join(st["turns"][k]["text"] for k in sorted(st["turns"]) if k > n)
+            st["turns"] = {}                    # never report the same words twice
+            hint = heard_hint(heard, unheard) if HEARD_HINT_MODE else None
+            log.event("heard_split", heard=heard[-40:], unheard=unheard[:80], sent=bool(hint), mode=HEARD_HINT_MODE)
+            if not hint:
+                return
+            log.note("system", hint)
+            try:
+                if HEARD_HINT_MODE == "client":
+                    await session.send_client_content(
+                        turns=types.Content(role="user", parts=[types.Part(text=hint)]), turn_complete=False)
+                else:
+                    await session.send_realtime_input(text=hint)
+            except Exception as e:      # a model that refuses mid-call content must not end the call
+                log.event("error", where="heard_hint", error=repr(e))
 
         async with genai.Client(api_key=self.api_key).aio.live.connect(
                 model=self.model, config=self._config(instructions, tools)) as session:
@@ -238,6 +337,7 @@ class GeminiLive:
                         log.audio("ai", audioop.ratecv(pcm8, 2, 1, 8000, 16000, None)[0], at=ai_head())
                         line.play(pcm8)
                         st["ai_last"] = ai_head()
+                        st["post_ai_ms"] = 0
 
             async def watchdog():
                 while True:
@@ -262,6 +362,17 @@ class GeminiLive:
                         st["nudged_for"], st["nudge_chars"] = st["heard_at"], st["heard_chars"]
                         log.event("nudge", silent_sec=round(now - st["heard_at"], 1))
                         await session.send_realtime_input(text=NUDGE_TEXT)
+                    if (not st["waiting"] and line.queued_sec() == 0 and not st["callee_turn"]
+                            and st["ai_last"] > 0 and st["vnudged_for"] != st["ai_last"]
+                            and st["post_ai_ms"] >= VOICE_NUDGE_MIN_MS
+                            and st["heard_at"] <= st["ai_last"]
+                            and now - st["post_ai_first"] > VOICE_NUDGE_AFTER + 0.5):
+                        # 11-13 replay: the restaurant's background kept the line "loud" for ten
+                        # seconds after the clerk's "對對", so waiting for quiet never fired.
+                        # Count from when the callee started answering instead.
+                        st["vnudged_for"] = st["ai_last"]
+                        log.event("voice_nudge", voiced_ms=st["post_ai_ms"], since_sec=round(now - st["post_ai_first"], 1))
+                        await session.send_realtime_input(text=VOICE_NUDGE_TEXT)
                     q = quiet_step(now, st["ai_last"], st["heard_at"], st["quiet_at"], quiet_after,
                                    answered=line.answered.is_set(), speaking=line.queued_sec() > 0 or st["callee_turn"],
                                    waiting=st["waiting"], callee_spoke=st["heard_chars"] >= MIN_HEARD_CHARS)
@@ -287,6 +398,7 @@ class GeminiLive:
                     log.event("recalled", dropped_sec=round(line.queued_sec(), 2))
                     log.note("system", "still ringing - the pick-up was misjudged; assistant muted")
                     line.clear()
+                    st["turns"], st["cut"] = {}, None
                     st["waiting"], st["wait_voiced"], st["recall"] = True, -10**9, True   # only the real pick-up unmutes
                     await session.send_realtime_input(text=RECALL_TEXT)
                     await line.answered.wait()
@@ -313,6 +425,21 @@ class GeminiLive:
                     strict = gate.feed(raw_rms * IN_GAIN)
                     relative = raw_gate.feed(raw_rms)
                     ai_talking = log.now() < st["ai_last"] + 0.4
+                    # 11-13: the model's own barge-in is set to low sensitivity (noise), so a clerk
+                    # who carried on after a pause got talked over for seconds.  Yield ourselves.
+                    if line.queued_sec() > 0 and raw_rms >= BARGE_RAW_RMS:
+                        st["barge_ms"] += len(raw) // 16
+                        if st["barge_ms"] >= BARGE_MS and not st["drop_turn"]:
+                            log.event("barge_in", dropped_sec=round(line.queued_sec(), 2))
+                            log.note("system", "callee talked over the assistant - assistant stopped")
+                            mark_cut()
+                            line.clear()
+                            st["drop_turn"], st["ai_last"] = True, log.now()
+                            if not st["gen"]:
+                                await resolve_cut()     # the whole answer is in: say what was missed now
+                    else:
+                        # speech dips between syllables: decay instead of resetting
+                        st["barge_ms"] = max(0, st["barge_ms"] - len(raw) // 32)
                     if ai_talking:
                         # our own voice echoes back on an analog line: old fixed gain and strict floor
                         passes, loud, gain = strict, gate.loud, IN_GAIN
@@ -325,6 +452,10 @@ class GeminiLive:
                         ms = len(pcm8) // 16
                         st["voiced_ms"] += ms
                         st["last_voiced"] = log.now()
+                        if not ai_talking:
+                            if not st["post_ai_ms"]:
+                                st["post_ai_first"] = log.now()
+                            st["post_ai_ms"] += ms
                         if st["waiting"]:
                             st["wait_voiced"] += ms
                     pcm16, st["rs_in"] = audioop.ratecv(pcm8, 2, 1, 8000, 16000, st["rs_in"])
@@ -366,6 +497,12 @@ class GeminiLive:
                                 elif fc.name == "end_call":
                                     log.note("ai", "hung up")
                                     await asyncio.sleep(line.queued_sec() + 0.8)
+                                    # 11-13: let the other side say their "好，掰掰" instead of cutting
+                                    # the line the instant our goodbye ends; stop once they go quiet
+                                    t_hang = log.now() + HANGUP_GRACE_MAX
+                                    await asyncio.sleep(HANGUP_GRACE)
+                                    while log.now() < t_hang and log.now() - st["last_voiced"] < 0.7:
+                                        await asyncio.sleep(0.2)
                                     await line.hangup()
                                     return "hangup", "assistant"
                         sc = m.server_content
@@ -374,17 +511,28 @@ class GeminiLive:
                         if sc.interrupted:
                             log.event("interrupted", dropped_sec=round(line.queued_sec(), 2))
                             log.ai_turn_end("interrupted")
+                            mark_cut()
                             line.clear()
-                        if sc.model_turn and not st["waiting"]:
+                        if sc.model_turn:
+                            st["gen"] = True
+                            rec = turn_rec(st["turn_no"])
+                            for part in sc.model_turn.parts:
+                                if part.inline_data and part.inline_data.data:
+                                    rec["audio"] += len(part.inline_data.data) / 48000   # 24 kHz 16-bit
+                        if sc.model_turn and not st["waiting"] and not st["drop_turn"]:
                             for part in sc.model_turn.parts:
                                 if part.inline_data and part.inline_data.data:
                                     pcm8, st["rs_out"] = audioop.ratecv(part.inline_data.data, 2, 1, 24000, 8000, st["rs_out"])
                                     if st["held"] is not None and not st["opened"]:
                                         st["held"].append(pcm8)
                                         continue
+                                    if not rec["start"]:
+                                        rec["start"] = ai_head()
                                     log.audio("ai", audioop.ratecv(pcm8, 2, 1, 8000, 16000, None)[0], at=ai_head())
                                     line.play(pcm8)
                                     st["ai_last"] = ai_head()
+                                    st["post_ai_ms"] = 0
+                                    rec["end"], rec["queued"] = ai_head(), rec["queued"] + len(pcm8) / 16000
                         if sc.input_transcription and sc.input_transcription.text:
                             text = sc.input_transcription.text
                             log.transcript("them", text)
@@ -402,6 +550,14 @@ class GeminiLive:
                                 start_waiting("hold_phrase")
                         if sc.output_transcription and sc.output_transcription.text:
                             log.transcript("ai", sc.output_transcription.text)
+                            turn_rec(st["turn_no"])["text"] += sc.output_transcription.text
+                        if sc.turn_complete or sc.interrupted:
+                            st["drop_turn"], st["barge_ms"] = False, 0
+                            st["gen"], st["turn_no"] = False, st["turn_no"] + 1
+                            for k in [k for k in st["turns"] if k < st["turn_no"] - 3]:
+                                del st["turns"][k]
+                            if st["cut"]:
+                                await resolve_cut()
                         if sc.turn_complete:
                             log.event("turn_complete")
                             log.ai_turn_end("turn_complete")
